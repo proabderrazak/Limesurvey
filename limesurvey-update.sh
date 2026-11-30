@@ -63,8 +63,7 @@ confirm() {
 }
 
 usage() {
-  heredoc <<EOF
-$SCRIPT_NAME $SCRIPT_VERSION — mise à jour d'une installation LimeSurvey
+  printf '%s\n' "$SCRIPT_NAME $SCRIPT_VERSION — mise à jour d'une installation LimeSurvey
 
 Usage :
   $SCRIPT_NAME [commande] -d <répertoire LimeSurvey> [options]
@@ -77,7 +76,7 @@ Commandes :
 
 Options :
   -d, --dir PATH           Répertoire de l'installation LimeSurvey (obligatoire)
-  -v, --version VERSION    Version cible : "latest" (défaut) ou p.ex. 6.6.4+241008
+  -v, --version VERSION    Version cible : \"latest\" (défaut) ou p.ex. 6.6.4+241008
   -s, --source FICHIER|URL Archive .zip / .tar.gz à utiliser au lieu de GitHub
   -b, --backup-dir PATH    Dossier des sauvegardes (défaut : $BACKUP_DIR)
       --allow-major        Autorise le passage à une version majeure supérieure
@@ -102,8 +101,7 @@ Exemples :
   sudo $SCRIPT_NAME update -d /var/www/limesurvey --dry-run
   sudo $SCRIPT_NAME update -d /var/www/limesurvey -v 6.6.4+241008
   sudo $SCRIPT_NAME update -d /var/www/limesurvey -s ~/limesurvey6.6.4+241008.zip
-  sudo $SCRIPT_NAME rollback -d /var/www/limesurvey
-EOF
+  sudo $SCRIPT_NAME rollback -d /var/www/limesurvey"
 }
 
 # --------------------------------------------------------------- arguments ---
@@ -142,7 +140,9 @@ need() { command -v "$1" >/dev/null 2>&1 || die "Commande requise introuvable : 
 
 # Équivalents en bash pur : certains hébergements mutualisés (LWS…) n'ont pas
 # basename, dirname, head, cmp, stat, base64, mktemp, tee, readlink.
-heredoc() { local l; while IFS= read -r l || [[ -n "$l" ]]; do printf '%s\n' "$l"; done; }  # remplace cat
+# Découpe un texte en tableau (1 élément par ligne non vide) sans process substitution
+# ni here-string : certains shells restreints n'ont ni /dev/fd ni /tmp accessible.
+to_array() { local -n _arr="$1"; local IFS=$'\n'; set -f; _arr=( $2 ); set +f; }
 bn() { local p="${1%/}"; echo "${p##*/}"; }
 dn() { local p="${1%/}"; if [[ "$p" == */* ]]; then p="${p%/*}"; echo "${p:-/}"; else echo .; fi; }
 first_line() { local l=""; IFS= read -r l || true; echo "$l"; }
@@ -190,14 +190,11 @@ read_version_php() {  # $1 = racine LimeSurvey, $2 = clé
 
 # Lit la configuration BDD de config.php -> variables DB_*
 load_db_config() {
-  local cfg="$LS_DIR/application/config/config.php" line k v
+  local cfg="$LS_DIR/application/config/config.php" out line k v lines=()
   [[ -f "$cfg" ]] || die "config.php introuvable : $cfg"
   DB_DRIVER=""; DB_HOST=""; DB_PORT=""; DB_NAME=""; DB_SOCKET=""
   DB_USER=""; DB_PASS=""; DB_PREFIX=""
-  while IFS=$'\t' read -r k v; do
-    [[ "$k" =~ ^DB_[A-Z]+$ ]] || continue
-    printf -v "$k" '%s' "$(hex_decode "$v")"
-  done < <("$PHP_BIN" -r '
+  out="$("$PHP_BIN" -r '
     define("BASEPATH", 1);
     $c = include $argv[1];
     if (!is_array($c) || empty($c["components"]["db"])) { fwrite(STDERR, "config invalide\n"); exit(1); }
@@ -213,7 +210,13 @@ load_db_config() {
     $out["DB_PASS"]   = isset($db["password"]) ? $db["password"] : "";
     $out["DB_PREFIX"] = isset($db["tablePrefix"]) ? $db["tablePrefix"] : "";
     foreach ($out as $k => $v) { echo $k, "\t", bin2hex((string)$v), "\n"; }
-  ' "$cfg") || die "Impossible de lire la configuration de la base dans $cfg"
+  ' "$cfg")" || die "Impossible de lire la configuration de la base dans $cfg"
+  to_array lines "$out"
+  for line in "${lines[@]}"; do
+    k="${line%%$'\t'*}"; v="${line#*$'\t'}"
+    [[ "$k" =~ ^DB_[A-Z]+$ ]] || continue
+    printf -v "$k" '%s' "$(hex_decode "$v")"
+  done
   [[ -n "$DB_DRIVER" ]] || die "connectionString introuvable dans $cfg"
 }
 
@@ -282,7 +285,7 @@ db_backup() {  # $1 = fichier de destination
     mysql)
       local tables=()
       if [[ -n "$DB_PREFIX" ]]; then
-        mapfile -t tables < <(mysql_prefixed_tables)
+        to_array tables "$(mysql_prefixed_tables)"
         (( ${#tables[@]} )) || die "Aucune table avec le préfixe '$DB_PREFIX' trouvée."
       fi
       "$(mysql_dump)" --defaults-extra-file="$(mysql_cnf)" --single-transaction --quick \
@@ -310,20 +313,19 @@ db_restore() {  # $1 = fichier dump
   case "$DB_DRIVER" in
     mysql)
       # Supprime les tables LimeSurvey (y compris celles créées par la migration)
-      local t drop="SET FOREIGN_KEY_CHECKS=0;"
-      while read -r t; do [[ -n "$t" ]] && drop+="DROP TABLE IF EXISTS \`${t//\`/\`\`}\`;"; done \
-        < <( if [[ -n "$DB_PREFIX" ]]; then mysql_prefixed_tables; else
-               "$(mysql_cli)" --defaults-extra-file="$(mysql_cnf)" -N -B "$DB_NAME" -e "SHOW TABLES"; fi )
+      local t drop="SET FOREIGN_KEY_CHECKS=0;" tl=()
+      if [[ -n "$DB_PREFIX" ]]; then to_array tl "$(mysql_prefixed_tables)"
+      else to_array tl "$("$(mysql_cli)" --defaults-extra-file="$(mysql_cnf)" -N -B "$DB_NAME" -e "SHOW TABLES")"; fi
+      for t in "${tl[@]+"${tl[@]}"}"; do drop+="DROP TABLE IF EXISTS \`${t//\`/\`\`}\`;"; done
       "$(mysql_cli)" --defaults-extra-file="$(mysql_cnf)" "$DB_NAME" -e "$drop"
       gunzip -c "$dump" | "$(mysql_cli)" --defaults-extra-file="$(mysql_cnf)" "$DB_NAME"
       ;;
     pgsql)
       pg_env
-      local t
-      while read -r t; do
-        [[ -n "$t" ]] && psql -X -q -c "DROP TABLE IF EXISTS $t CASCADE"
-      done < <( if [[ -n "$DB_PREFIX" ]]; then pg_prefixed_tables; else
-                  psql -X -A -t -c "SELECT quote_ident(schemaname)||'.'||quote_ident(tablename) FROM pg_tables WHERE schemaname = current_schema()"; fi )
+      local t tl=()
+      if [[ -n "$DB_PREFIX" ]]; then to_array tl "$(pg_prefixed_tables)"
+      else to_array tl "$(psql -X -A -t -c "SELECT quote_ident(schemaname)||'.'||quote_ident(tablename) FROM pg_tables WHERE schemaname = current_schema()")"; fi
+      for t in "${tl[@]+"${tl[@]}"}"; do psql -X -q -c "DROP TABLE IF EXISTS $t CASCADE"; done
       pg_restore --no-owner -d "$DB_NAME" "$dump"
       ;;
   esac
@@ -346,21 +348,21 @@ resolve_target() {
   [[ -n "$all" ]] || die "Impossible de récupérer la liste des versions depuis $REPO_URL"
   if [[ "$TARGET_VERSION" == "latest" ]]; then
     if (( ALLOW_MAJOR )); then
-      TARGET_VERSION="$(tail -1 <<<"$all")"
+      TARGET_VERSION="$(printf '%s\n' "$all" | tail -1)"
     else
-      TARGET_VERSION="$(grep -E "^$(ver_major "$CUR_VERSION")\." <<<"$all" | tail -1)"
-      local newest; newest="$(tail -1 <<<"$all")"
+      TARGET_VERSION="$(printf '%s\n' "$all" | grep -E "^$(ver_major "$CUR_VERSION")\." | tail -1)"
+      local newest; newest="$(printf '%s\n' "$all" | tail -1)"
       if [[ "$(ver_major "$newest")" != "$(ver_major "$CUR_VERSION")" ]]; then
         warn "Une version majeure plus récente existe : $newest (utilisez --allow-major pour y passer)."
       fi
     fi
   elif [[ "$TARGET_VERSION" != *+* ]]; then
     # Version sans numéro de build : on complète (6.6.4 -> 6.6.4+241008)
-    local m; m="$(grep -E "^${TARGET_VERSION//./\\.}\+" <<<"$all" | tail -1)"
+    local m; m="$(printf '%s\n' "$all" | grep -E "^${TARGET_VERSION//./\\.}\+" | tail -1)"
     [[ -n "$m" ]] || die "Version introuvable : $TARGET_VERSION"
     TARGET_VERSION="$m"
   else
-    grep -qxF "$TARGET_VERSION" <<<"$all" || die "Version introuvable : $TARGET_VERSION"
+    printf '%s\n' "$all" | grep -qxF "$TARGET_VERSION" || die "Version introuvable : $TARGET_VERSION"
   fi
   [[ -n "$TARGET_VERSION" ]] || die "Aucune version cible trouvée."
 }
@@ -401,16 +403,16 @@ fetch_release() {  # -> NEW_ROOT
 
 # -------------------------------------------------------------- manifeste ---
 write_manifest() {
-  heredoc >"$MANIFEST" <<EOF
-# Manifeste de mise à jour LimeSurvey — $TS
-LS_DIR=$(printf '%q' "$LS_DIR")
-OLD_DIR=$(printf '%q' "$OLD_DIR")
-FROM_VERSION=$(printf '%q' "$CUR_VERSION")
-TO_VERSION=$(printf '%q' "$NEW_VERSION")
-DB_DUMP=$(printf '%q' "$DB_DUMP")
-FILES_ARCHIVE=$(printf '%q' "$FILES_ARCHIVE")
-OWNER=$(printf '%q' "$OWNER")
-EOF
+  {
+    echo "# Manifeste de mise à jour LimeSurvey — $TS"
+    printf 'LS_DIR=%q\n'        "$LS_DIR"
+    printf 'OLD_DIR=%q\n'       "$OLD_DIR"
+    printf 'FROM_VERSION=%q\n'  "$CUR_VERSION"
+    printf 'TO_VERSION=%q\n'    "$NEW_VERSION"
+    printf 'DB_DUMP=%q\n'       "$DB_DUMP"
+    printf 'FILES_ARCHIVE=%q\n' "$FILES_ARCHIVE"
+    printf 'OWNER=%q\n'         "$OWNER"
+  } >"$MANIFEST"
 }
 
 # ---------------------------------------------------- préparation arborescence --
@@ -420,12 +422,13 @@ build_staging() {  # copie la nouvelle version + éléments conservés -> $STAGI
 
   # 1) Fichiers de configuration propres à l'installation (config.php, security.php…)
   local f rel
-  while IFS= read -r -d '' f; do
+  for f in "$LS_DIR"/application/config/* "$LS_DIR"/application/config/.[!.]*; do
+    [[ -f "$f" ]] || continue
     rel="${f#"$LS_DIR"/}"
     if [[ ! -e "$NEW_ROOT/$rel" ]]; then
       run cp -a "$f" "$STAGING/$rel"; ok "Conservé : $rel"
     fi
-  done < <(find "$LS_DIR/application/config" -maxdepth 1 -type f -print0)
+  done
 
   # 2) Dossier upload/ (fichiers des enquêtes, thèmes et plugins utilisateurs)
   if [[ -d "$LS_DIR/upload" ]]; then
@@ -654,13 +657,11 @@ cmd_update() {
   echo
   if (( DRY_RUN )); then ok "Simulation terminée : $CUR_VERSION -> $installed (rien n'a été modifié)"; return 0; fi
   ok "LimeSurvey mis à jour : $CUR_VERSION -> $installed"
-  heredoc <<EOF
-   Sauvegarde BDD     : ${DB_DUMP:-aucune}
-   Archive fichiers   : ${FILES_ARCHIVE:-aucune}
-   Ancienne version   : $OLD_DIR
-   Retour arrière     : $SCRIPT_NAME rollback -d $LS_DIR
-   Après vérification, vous pouvez supprimer : $OLD_DIR
-EOF
+  echo "   Sauvegarde BDD     : ${DB_DUMP:-aucune}"
+  echo "   Archive fichiers   : ${FILES_ARCHIVE:-aucune}"
+  echo "   Ancienne version   : $OLD_DIR"
+  echo "   Retour arrière     : bash $0 rollback -d $LS_DIR -b $BACKUP_DIR"
+  echo "   Après vérification, vous pouvez supprimer : $OLD_DIR"
 }
 
 do_rollback() {  # $1 = manifeste

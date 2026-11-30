@@ -1,0 +1,11 @@
+# Outil de mise à jour LimeSurvey : pas de listing, pas d'accès direct aux données
+Options -Indexes
+<FilesMatch "\.(json|log|sql|lock|zip)$">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</FilesMatch>

@@ -1,5 +1,7 @@
 # limesurvey-update.sh
 
+> **Sans SSH ?** Le dossier [`web/`](web/README.md) contient la même chose sous forme de page web.
+
 Script Bash qui met à jour une installation LimeSurvey (3.x à 7.x), avec sauvegarde et retour arrière.
 
 ## Ce que fait le script

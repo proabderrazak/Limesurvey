@@ -70,6 +70,7 @@ Usage :
 
 Commandes :
   update      (défaut) Met à jour l'installation
+  backup      Sauvegarde uniquement la base de données (avec vérification)
   check       Affiche la version installée et la dernière version disponible
   list        Liste les versions disponibles (même version majeure par défaut)
   rollback    Restaure l'état précédant la dernière mise à jour (fichiers + BDD)
@@ -130,7 +131,7 @@ parse_args() {
     esac
     shift
   done
-  [[ "$COMMAND" =~ ^(update|check|list|rollback)$ ]] || { usage >&2; die "Commande inconnue : $COMMAND"; }
+  [[ "$COMMAND" =~ ^(update|check|list|rollback|backup)$ ]] || { usage >&2; die "Commande inconnue : $COMMAND"; }
   [[ -n "$LS_DIR" ]] || { usage >&2; die "L'option --dir est obligatoire."; }
   LS_DIR="$(cd "$LS_DIR" 2>/dev/null && pwd -P)" || die "Répertoire introuvable : $LS_DIR"
 }
@@ -218,10 +219,17 @@ load_db_config() {
     printf -v "$k" '%s' "$(hex_decode "$v")"
   done
   [[ -n "$DB_DRIVER" ]] || die "connectionString introuvable dans $cfg"
+  mysql_cnf_init
 }
 
 # --- MySQL / MariaDB ---------------------------------------------------------
 MYCNF=""
+# Crée le fichier d'identifiants dans le shell principal (et non dans un $(…),
+# sinon il ne serait jamais supprimé). Appelé par load_db_config.
+mysql_cnf_init() {
+  [[ "$DB_DRIVER" == mysql && -z "$MYCNF" ]] || return 0
+  mysql_cnf >/dev/null
+}
 mysql_cnf() {
   if [[ -z "$MYCNF" ]]; then
     mkdir -p "$BACKUP_DIR"
@@ -277,13 +285,23 @@ db_check_tools() {
   esac
 }
 
+# Nombre de tables contenues dans un dump
+db_dump_table_count() {
+  local n
+  case "$DB_DRIVER" in
+    mysql) n="$(gunzip -c "$1" 2>/dev/null | grep -c '^CREATE TABLE')" || true ;;
+    pgsql) n="$(pg_restore -l "$1" 2>/dev/null | grep -c ' TABLE ')" || true ;;
+  esac
+  echo "${n:-0}"
+}
+
 db_backup() {  # $1 = fichier de destination
   local dest="$1"
   info "Sauvegarde de la base '$DB_NAME' ($DB_DRIVER, préfixe '${DB_PREFIX}')…"
   (( DRY_RUN )) && { echo "   [dry-run] dump -> $dest"; return 0; }
+  local tables=()
   case "$DB_DRIVER" in
     mysql)
-      local tables=()
       if [[ -n "$DB_PREFIX" ]]; then
         to_array tables "$(mysql_prefixed_tables)"
         (( ${#tables[@]} )) || die "Aucune table avec le préfixe '$DB_PREFIX' trouvée."
@@ -302,13 +320,21 @@ db_backup() {  # $1 = fichier de destination
       ;;
   esac
   [[ -s "$dest" ]] || die "La sauvegarde de la base est vide : $dest"
-  ok "Base sauvegardée : $dest ($(du -h "$dest" | cut -f1))"
+  local n expected="${#tables[@]}"
+  n="$(db_dump_table_count "$dest")"
+  if (( n == 0 )) || { [[ "$DB_DRIVER" == mysql ]] && (( expected > 0 && n < expected )); }; then
+    mv -f "$dest" "$dest.INVALIDE"
+    die "Sauvegarde INVALIDE : $n table(s) dans le dump (attendu : ${expected:-≥1}). Rien n'a été modifié. Fichier : $dest.INVALIDE"
+  fi
+  ok "Base sauvegardée : $dest ($(du -h "$dest" | cut -f1), $n tables)"
 }
 
 db_restore() {  # $1 = fichier dump
   local dump="$1"
   [[ -s "$dump" ]] || die "Dump introuvable : $dump"
-  info "Restauration de la base depuis $dump…"
+  local n; n="$(db_dump_table_count "$dump")"
+  (( n > 0 )) || die "Le dump $dump ne contient aucune table : restauration refusée, la base n'a PAS été modifiée."
+  info "Restauration de la base depuis $dump ($n tables)…"
   (( DRY_RUN )) && return 0
   case "$DB_DRIVER" in
     mysql)
@@ -539,6 +565,21 @@ preflight() {
   load_db_config
 }
 
+cmd_backup() {
+  preflight
+  db_check_tools
+  mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
+  LOG_FILE="$BACKUP_DIR/backup-$TS.log"; : >"$LOG_FILE"
+  local name ext; name="$(bn "$LS_DIR")"
+  case "$DB_DRIVER" in mysql) ext=sql.gz ;; pgsql) ext=pgdump ;; esac
+  if [[ "$DB_DRIVER" == mysql ]]; then
+    local t=(); to_array t "$(mysql_prefixed_tables)"
+    info "Tables trouvées avec le préfixe '$DB_PREFIX' : ${#t[@]}"
+    info "Outil de sauvegarde : $("$(mysql_dump)" --version 2>&1)"
+  fi
+  db_backup "$BACKUP_DIR/db-$name-$CUR_VERSION-$TS.$ext"
+}
+
 cmd_check() {
   preflight
   info "Installation : $LS_DIR"
@@ -580,7 +621,6 @@ cmd_update() {
   # Dossier de travail sur le même système de fichiers que l'installation
   WORK_DIR="$parent/.${name}.update-$TS-$$"
   mkdir "$WORK_DIR" || die "Impossible de créer $WORK_DIR"
-  trap 'rm -rf "$WORK_DIR"; [[ -z "$MYCNF" ]] || rm -f "$MYCNF"' EXIT
 
   if [[ -z "$SOURCE" ]] && ! ver_lt "$CUR_VERSION" "$TARGET_VERSION" && (( ! FORCE )); then
     ok "Déjà à jour ($CUR_VERSION, dernière : $TARGET_VERSION). Rien à faire."
@@ -690,6 +730,15 @@ do_rollback() {  # $1 = manifeste
   [[ -n "$LS_DIR_M" ]] || die "Manifeste incomplet ou corrompu : $m"
   [[ "$LS_DIR_M" == "$LS_DIR" ]] || die "Le manifeste concerne $LS_DIR_M, pas $LS_DIR."
 
+  # 0) Vérifie la sauvegarde de la base AVANT de toucher à quoi que ce soit
+  if [[ -n "$DB_DUMP_M" ]]; then
+    load_db_config
+    db_check_tools
+    [[ -s "$DB_DUMP_M" ]] || die "Sauvegarde de base introuvable : $DB_DUMP_M. Rien n'a été modifié."
+    (( $(db_dump_table_count "$DB_DUMP_M") > 0 )) \
+      || die "La sauvegarde $DB_DUMP_M ne contient aucune table : retour arrière refusé, rien n'a été modifié."
+  fi
+
   # 1) Fichiers
   local failed; failed="$(dn "$LS_DIR")/.$(bn "$LS_DIR").failed-$(date +%Y%m%d-%H%M%S)"
   if [[ -d "$OLD_DIR_M" ]]; then
@@ -732,16 +781,22 @@ cmd_rollback() {
   info "Manifeste : $MANIFEST"
   sed 's/^/   /' "$MANIFEST" | grep -v '^   #'
   confirm "Restaurer cette sauvegarde (fichiers ET base de données) ?" || die "Annulé."
-  trap '[[ -z "$MYCNF" ]] || rm -f "$MYCNF"' EXIT
   do_rollback "$MANIFEST"
   (( DRY_RUN )) || rm -f "$BACKUP_DIR/manifest-$name-latest.txt"
   ok "Retour arrière terminé."
 }
 
+cleanup() {
+  if [[ -n "$MYCNF" ]]; then rm -f "$MYCNF"; fi
+  if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then rm -rf "$WORK_DIR"; fi
+}
+
 main() {
   parse_args "$@"
+  trap cleanup EXIT
   case "$COMMAND" in
     check)    cmd_check ;;
+    backup)   cmd_backup ;;
     list)     cmd_list ;;
     update)   cmd_update ;;
     rollback) cmd_rollback ;;

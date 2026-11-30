@@ -10,7 +10,10 @@
 #  Licence : MIT
 # =============================================================================
 set -Eeuo pipefail
-umask 027
+# Droits standard (dossiers 755, fichiers 644) : sur un hébergement mutualisé,
+# le serveur web tourne sous un autre utilisateur et doit pouvoir lire le site.
+# Les sauvegardes sont protégées séparément (dossier en 700, identifiants en 600).
+umask 022
 
 SCRIPT_NAME="${0##*/}"
 SCRIPT_VERSION="1.0.0"
@@ -531,6 +534,12 @@ build_staging() {  # copie la nouvelle version + éléments conservés -> $STAGI
     run chown -R "$OWNER" "$STAGING"
   fi
   run chmod -R u+rwX "$STAGING/tmp" "$STAGING/upload" "$STAGING/application/config"
+  # Le serveur web doit pouvoir lire le code : droits standard sur la nouvelle version
+  run find "$STAGING" -path "$STAGING/upload" -prune -o -type d ! -perm -0055 -exec chmod go+rx {} +
+  run find "$STAGING" -path "$STAGING/upload" -prune -o -type f ! -perm -0044 -exec chmod go+r {} +
+  # Même droits que l'ancienne racine (p.ex. 755 ou 750 selon l'hébergeur)
+  local mode; mode="$("$PHP_BIN" -r 'printf("%o", fileperms($argv[1]) & 07777);' "$LS_DIR")"
+  [[ -n "$mode" ]] && run chmod "$mode" "$STAGING"
 }
 
 swap_dirs() {  # $1 = répertoire à remplacer, $2 = remplaçant, $3 = destination de l'ancien

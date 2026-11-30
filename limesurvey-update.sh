@@ -429,6 +429,26 @@ build_staging() {  # copie la nouvelle version + éléments conservés -> $STAGI
     done
   done
 
+  # 3b) Éléments à la racine qui n'appartiennent pas à LimeSurvey
+  #     (autres applications, .user.ini, fichiers de vérification…)
+  local e
+  for e in "$LS_DIR"/* "$LS_DIR"/.[!.]* "$LS_DIR"/..?*; do
+    [[ -e "$e" || -L "$e" ]] || continue
+    name="$(basename "$e")"
+    if [[ ! -e "$NEW_ROOT/$name" && ! -L "$NEW_ROOT/$name" ]]; then
+      run cp -a "$e" "$STAGING/$name"
+      ok "Conservé (hors LimeSurvey) : $name"
+    fi
+  done
+
+  # 3c) .htaccess modifié : on garde celui de la nouvelle version, mais on prévient
+  if [[ -f "$LS_DIR/.htaccess" && -f "$NEW_ROOT/.htaccess" ]] \
+     && ! cmp -s "$LS_DIR/.htaccess" "$NEW_ROOT/.htaccess" \
+     && [[ " ${EXTRA_KEEP[*]+"${EXTRA_KEEP[*]}"} " != *" .htaccess "* ]]; then
+    warn ".htaccess diffère de celui de la nouvelle version : celui de la nouvelle version sera utilisé."
+    warn "   (ancien conservé dans la sauvegarde ; relancez avec --keep .htaccess pour garder le vôtre)"
+  fi
+
   # 4) Chemins supplémentaires demandés
   local k
   for k in "${EXTRA_KEEP[@]+"${EXTRA_KEEP[@]}"}"; do

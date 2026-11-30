@@ -13,6 +13,8 @@ Script Bash qui met à jour une installation LimeSurvey (3.x à 7.x), avec sauve
    - `config.php`, `security.php` (les clés de chiffrement) et tout autre fichier de `application/config` absent de la nouvelle version ;
    - `upload/` (fichiers des enquêtes, thèmes et plugins utilisateurs), copié en liens physiques, donc instantané et sans espace disque en plus ;
    - les plugins et thèmes ajoutés à la main dans `plugins/` et `themes/` ;
+   - tout ce qui, à la racine, n'appartient pas à LimeSurvey (autre application, `.user.ini`…) ;
+   - si votre `.htaccess` est différent de celui de la nouvelle version, le script affiche un avertissement : ajoutez `--keep .htaccess` pour garder le vôtre ;
    - les chemins passés avec `--keep`.
 5. **Bascule** par simple renommage de répertoires, ce qui limite l'interruption à quelques secondes. L'ancienne version reste dans `.<nom>.old-<version>-<date>`.
 6. **Migration de la base** avec `php application/commands/console.php updatedb`, lancée sous l'utilisateur web. Le script vérifie ensuite la version du schéma enregistrée en base.
@@ -38,6 +40,16 @@ Mise à jour automatique, par exemple chaque dimanche à 3 h, en cron :
 ```
 0 3 * * 0  root  /opt/limesurvey-update.sh update -d /var/www/limesurvey -y >> /var/log/limesurvey-update.log 2>&1
 ```
+
+## Hébergement mutualisé (sans root)
+
+Lancez le script sans `sudo` et placez les sauvegardes dans votre dossier personnel :
+
+```bash
+~/limesurvey-updater/limesurvey-update.sh update -d ~/htdocs/mon-site -b ~/backups-limesurvey --dry-run
+```
+
+Prévoyez environ trois fois la taille de l'installation en espace libre : l'archive téléchargée, la nouvelle arborescence et la sauvegarde.
 
 ## Prérequis
 

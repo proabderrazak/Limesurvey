@@ -43,11 +43,13 @@ Mise à jour automatique, par exemple chaque dimanche à 3 h, en cron :
 
 ## Hébergement mutualisé (sans root)
 
-Lancez le script sans `sudo` et placez les sauvegardes dans votre dossier personnel :
+Lancez le script avec `bash` (certains hébergeurs interdisent l'exécution directe), sans `sudo`, et placez les sauvegardes dans votre dossier personnel :
 
 ```bash
-~/limesurvey-updater/limesurvey-update.sh update -d ~/htdocs/mon-site -b ~/backups-limesurvey --dry-run
+bash ~/limesurvey-updater/limesurvey-update.sh update -d ~/htdocs/mon-site -b ~/backups-limesurvey --dry-run
 ```
+
+Le script fonctionne aussi dans les terminaux réduits, comme celui de LWS, où `basename`, `dirname`, `head`, `cat`, `stat`, `mktemp`, `tee` ou `base64` n'existent pas. Il vérifie que toutes les commandes nécessaires sont présentes avant de modifier quoi que ce soit.
 
 Prévoyez environ trois fois la taille de l'installation en espace libre : l'archive téléchargée, la nouvelle arborescence et la sauvegarde.
 

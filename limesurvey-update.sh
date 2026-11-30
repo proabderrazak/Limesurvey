@@ -12,7 +12,7 @@
 set -Eeuo pipefail
 umask 027
 
-SCRIPT_NAME="$(basename "$0")"
+SCRIPT_NAME="${0##*/}"
 SCRIPT_VERSION="1.0.0"
 REPO_URL="https://github.com/LimeSurvey/LimeSurvey"
 TS="$(date +%Y%m%d-%H%M%S)"
@@ -63,7 +63,7 @@ confirm() {
 }
 
 usage() {
-  cat <<EOF
+  heredoc <<EOF
 $SCRIPT_NAME $SCRIPT_VERSION — mise à jour d'une installation LimeSurvey
 
 Usage :
@@ -140,15 +140,39 @@ parse_args() {
 # ------------------------------------------------------------------ outils ---
 need() { command -v "$1" >/dev/null 2>&1 || die "Commande requise introuvable : $1"; }
 
+# Équivalents en bash pur : certains hébergements mutualisés (LWS…) n'ont pas
+# basename, dirname, head, cmp, stat, base64, mktemp, tee, readlink.
+heredoc() { local l; while IFS= read -r l || [[ -n "$l" ]]; do printf '%s\n' "$l"; done; }  # remplace cat
+bn() { local p="${1%/}"; echo "${p##*/}"; }
+dn() { local p="${1%/}"; if [[ "$p" == */* ]]; then p="${p%/*}"; echo "${p:-/}"; else echo .; fi; }
+first_line() { local l=""; IFS= read -r l || true; echo "$l"; }
+same_content() { [[ -f "$1" && -f "$2" && "$(< "$1")" == "$(< "$2")" ]]; }
+hex_decode() { local h="$1" out="" c i; for (( i=0; i<${#h}; i+=2 )); do printf -v c "\\x${h:i:2}"; out+="$c"; done; printf '%s' "$out"; }
+file_owner() {  # user:group du fichier
+  if command -v stat >/dev/null 2>&1; then stat -c '%U:%G' "$1"; return; fi
+  "$PHP_BIN" -r '$u = fileowner($argv[1]); $g = filegroup($argv[1]);
+    if (function_exists("posix_getpwuid")) { $pu = posix_getpwuid($u); $pg = posix_getgrgid($g); $u = $pu ? $pu["name"] : $u; $g = $pg ? $pg["name"] : $g; }
+    echo $u, ":", $g;' "$1"
+}
+
 ver_base()  { echo "${1%%+*}"; }                     # 6.6.4+241008 -> 6.6.4
 ver_major() { local b; b="$(ver_base "$1")"; echo "${b%%.*}"; }
 ver_lt()    { [[ "$(ver_base "$1")" != "$(ver_base "$2")" ]] && \
-              [[ "$(printf '%s\n%s\n' "$(ver_base "$1")" "$(ver_base "$2")" | sort -V | head -1)" == "$(ver_base "$1")" ]]; }
+              [[ "$(printf '%s\n%s\n' "$(ver_base "$1")" "$(ver_base "$2")" | sort -V | first_line)" == "$(ver_base "$1")" ]]; }
+
+run_in_dir_logged() {  # $1 = dossier ; affiche et journalise la sortie (remplace tee)
+  local dir="$1" out rc=0; shift
+  out="$( cd "$dir" && "$@" 2>&1 )" || rc=$?
+  printf '%s\n' "$out"
+  if [[ -n "$LOG_FILE" ]]; then printf '%s\n' "$out" >>"$LOG_FILE"; fi
+  return $rc
+}
 
 as_web_user() {  # exécute en tant que propriétaire des fichiers si on est root
-  if [[ $EUID -eq 0 && -n "$WEB_USER" && "$WEB_USER" != "root" ]]; then
-    if command -v runuser >/dev/null; then runuser -u "$WEB_USER" -- "$@"
-    else sudo -u "$WEB_USER" -- "$@"; fi
+  if [[ $EUID -eq 0 && -n "$WEB_USER" && "$WEB_USER" != "root" && "$WEB_USER" != "0" ]]; then
+    if command -v runuser >/dev/null 2>&1; then runuser -u "$WEB_USER" -- "$@"
+    elif command -v sudo >/dev/null 2>&1; then sudo -u "$WEB_USER" -- "$@"
+    else "$@"; fi
   else
     "$@"
   fi
@@ -172,7 +196,7 @@ load_db_config() {
   DB_USER=""; DB_PASS=""; DB_PREFIX=""
   while IFS=$'\t' read -r k v; do
     [[ "$k" =~ ^DB_[A-Z]+$ ]] || continue
-    printf -v "$k" '%s' "$(printf '%s' "$v" | base64 -d)"
+    printf -v "$k" '%s' "$(hex_decode "$v")"
   done < <("$PHP_BIN" -r '
     define("BASEPATH", 1);
     $c = include $argv[1];
@@ -188,7 +212,7 @@ load_db_config() {
     $out["DB_USER"]   = isset($db["username"]) ? $db["username"] : "";
     $out["DB_PASS"]   = isset($db["password"]) ? $db["password"] : "";
     $out["DB_PREFIX"] = isset($db["tablePrefix"]) ? $db["tablePrefix"] : "";
-    foreach ($out as $k => $v) { echo $k, "\t", base64_encode((string)$v), "\n"; }
+    foreach ($out as $k => $v) { echo $k, "\t", bin2hex((string)$v), "\n"; }
   ' "$cfg") || die "Impossible de lire la configuration de la base dans $cfg"
   [[ -n "$DB_DRIVER" ]] || die "connectionString introuvable dans $cfg"
 }
@@ -197,7 +221,8 @@ load_db_config() {
 MYCNF=""
 mysql_cnf() {
   if [[ -z "$MYCNF" ]]; then
-    MYCNF="$(mktemp)"; chmod 600 "$MYCNF"
+    mkdir -p "$BACKUP_DIR"
+    MYCNF="$BACKUP_DIR/.my-$$.cnf"; ( umask 077; : >"$MYCNF" )
     {
       echo "[client]"
       echo "user=\"${DB_USER//\"/\\\"}\""
@@ -261,7 +286,7 @@ db_backup() {  # $1 = fichier de destination
         (( ${#tables[@]} )) || die "Aucune table avec le préfixe '$DB_PREFIX' trouvée."
       fi
       "$(mysql_dump)" --defaults-extra-file="$(mysql_cnf)" --single-transaction --quick \
-        --routines --triggers --default-character-set=utf8mb4 "$DB_NAME" "${tables[@]}" \
+        --no-tablespaces --default-character-set=utf8mb4 "$DB_NAME" "${tables[@]}" \
         | gzip >"$dest"
       ;;
     pgsql)
@@ -346,7 +371,7 @@ fetch_release() {  # -> NEW_ROOT
   mkdir -p "$work/src"
   if [[ -n "$SOURCE" ]]; then
     if [[ "$SOURCE" =~ ^https?:// ]]; then
-      archive="$work/$(basename "${SOURCE%%\?*}")"
+      archive="$work/$(bn "${SOURCE%%\?*}")"
       info "Téléchargement de $SOURCE…"
       curl -fL --retry 3 -o "$archive" "$SOURCE" || die "Échec du téléchargement."
     else
@@ -370,13 +395,13 @@ fetch_release() {  # -> NEW_ROOT
   local vp
   vp="$(find "$work/src" -maxdepth 4 -path '*/application/config/version.php' -print -quit)"
   [[ -n "$vp" ]] || die "L'archive ne semble pas contenir LimeSurvey (version.php absent)."
-  NEW_ROOT="$(dirname "$(dirname "$(dirname "$vp")")")"
+  NEW_ROOT="$(dn "$(dn "$(dn "$vp")")")"
   [[ -f "$NEW_ROOT/application/commands/console.php" ]] || die "Archive incomplète : console.php absent."
 }
 
 # -------------------------------------------------------------- manifeste ---
 write_manifest() {
-  cat >"$MANIFEST" <<EOF
+  heredoc >"$MANIFEST" <<EOF
 # Manifeste de mise à jour LimeSurvey — $TS
 LS_DIR=$(printf '%q' "$LS_DIR")
 OLD_DIR=$(printf '%q' "$OLD_DIR")
@@ -420,7 +445,7 @@ build_staging() {  # copie la nouvelle version + éléments conservés -> $STAGI
     [[ -d "$LS_DIR/$d" ]] || continue
     for name in "$LS_DIR/$d"/*/; do
       [[ -d "$name" ]] || continue
-      name="$(basename "$name")"
+      name="$(bn "$name")"
       if [[ ! -e "$NEW_ROOT/$d/$name" ]]; then
         run mkdir -p "$STAGING/$d"
         run cp -a "$LS_DIR/$d/$name" "$STAGING/$d/$name"
@@ -434,7 +459,7 @@ build_staging() {  # copie la nouvelle version + éléments conservés -> $STAGI
   local e
   for e in "$LS_DIR"/* "$LS_DIR"/.[!.]* "$LS_DIR"/..?*; do
     [[ -e "$e" || -L "$e" ]] || continue
-    name="$(basename "$e")"
+    name="$(bn "$e")"
     if [[ ! -e "$NEW_ROOT/$name" && ! -L "$NEW_ROOT/$name" ]]; then
       run cp -a "$e" "$STAGING/$name"
       ok "Conservé (hors LimeSurvey) : $name"
@@ -443,7 +468,7 @@ build_staging() {  # copie la nouvelle version + éléments conservés -> $STAGI
 
   # 3c) .htaccess modifié : on garde celui de la nouvelle version, mais on prévient
   if [[ -f "$LS_DIR/.htaccess" && -f "$NEW_ROOT/.htaccess" ]] \
-     && ! cmp -s "$LS_DIR/.htaccess" "$NEW_ROOT/.htaccess" \
+     && ! same_content "$LS_DIR/.htaccess" "$NEW_ROOT/.htaccess" \
      && [[ " ${EXTRA_KEEP[*]+"${EXTRA_KEEP[*]}"} " != *" .htaccess "* ]]; then
     warn ".htaccess diffère de celui de la nouvelle version : celui de la nouvelle version sera utilisé."
     warn "   (ancien conservé dans la sauvegarde ; relancez avec --keep .htaccess pour garder le vôtre)"
@@ -455,7 +480,7 @@ build_staging() {  # copie la nouvelle version + éléments conservés -> $STAGI
     k="${k#/}"
     if [[ -e "$LS_DIR/$k" ]]; then
       run rm -rf "$STAGING/$k"
-      run mkdir -p "$(dirname "$STAGING/$k")"
+      run mkdir -p "$(dn "$STAGING/$k")"
       run cp -a "$LS_DIR/$k" "$STAGING/$k"
       ok "Conservé (--keep) : $k"
     else
@@ -465,7 +490,7 @@ build_staging() {  # copie la nouvelle version + éléments conservés -> $STAGI
 
   # 5) Dossiers temporaires propres et droits
   run mkdir -p "$STAGING/tmp/assets" "$STAGING/tmp/runtime" "$STAGING/tmp/upload" "$STAGING/upload"
-  if [[ $EUID -eq 0 ]]; then
+  if [[ $EUID -eq 0 ]] && command -v chown >/dev/null 2>&1; then
     run chown -R "$OWNER" "$STAGING"
   fi
   run chmod -R u+rwX "$STAGING/tmp" "$STAGING/upload" "$STAGING/application/config"
@@ -487,13 +512,18 @@ clear_cache() {
 
 # ================================================================ commandes ===
 preflight() {
-  need "$PHP_BIN"; need tar; need curl; need find; need base64; need gzip
+  # Toutes les commandes externes utilisées, vérifiées AVANT toute modification
+  local c
+  for c in "$PHP_BIN" tar gzip gunzip find cp mv rm mkdir chmod date sort sed grep tail cut du; do need "$c"; done
+  if [[ -z "$SOURCE" || "$SOURCE" =~ ^https?:// ]]; then need curl; fi
+  if [[ -z "$SOURCE" ]]; then need git; fi
+  if [[ "$SOURCE" == *.zip ]]; then need unzip; fi
   [[ -f "$LS_DIR/application/config/version.php" ]] || die "$LS_DIR n'est pas une installation LimeSurvey."
   [[ -f "$LS_DIR/application/config/config.php" ]]  || die "config.php absent : LimeSurvey n'est pas installé dans $LS_DIR."
   CUR_VERSION="$(read_version_php "$LS_DIR" versionnumber)"
   CUR_DBVERSION="$(read_version_php "$LS_DIR" dbversionnumber)"
   [[ -n "$CUR_VERSION" ]] || die "Impossible de lire la version installée."
-  OWNER="$(stat -c '%U:%G' "$LS_DIR")"
+  OWNER="$(file_owner "$LS_DIR")"
   [[ -n "$WEB_USER" ]] || WEB_USER="${OWNER%%:*}"
   load_db_config
 }
@@ -520,8 +550,10 @@ cmd_list() {
 }
 
 cmd_update() {
-  [[ $EUID -eq 0 ]] || warn "Non exécuté en root : les droits des fichiers pourraient poser problème."
   preflight
+  if [[ $EUID -ne 0 && ! -w "$LS_DIR" ]]; then
+    die "Pas de droit d'écriture sur $LS_DIR : lancez le script avec le compte propriétaire des fichiers (ou root)."
+  fi
   (( DO_DB_BACKUP )) && db_check_tools
 
   mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
@@ -532,10 +564,11 @@ cmd_update() {
   resolve_target
 
   local parent name
-  parent="$(dirname "$LS_DIR")"; name="$(basename "$LS_DIR")"
+  parent="$(dn "$LS_DIR")"; name="$(bn "$LS_DIR")"
   [[ -w "$parent" ]] || die "Le répertoire parent $parent doit être accessible en écriture."
   # Dossier de travail sur le même système de fichiers que l'installation
-  WORK_DIR="$(mktemp -d "$parent/.${name}.update-XXXXXX")"
+  WORK_DIR="$parent/.${name}.update-$TS-$$"
+  mkdir "$WORK_DIR" || die "Impossible de créer $WORK_DIR"
   trap 'rm -rf "$WORK_DIR"; [[ -z "$MYCNF" ]] || rm -f "$MYCNF"' EXIT
 
   if [[ -z "$SOURCE" ]] && ! ver_lt "$CUR_VERSION" "$TARGET_VERSION" && (( ! FORCE )); then
@@ -592,14 +625,14 @@ cmd_update() {
   swap_dirs "$LS_DIR" "$STAGING" "$OLD_DIR"
   ok "Fichiers en place. Ancienne version conservée dans $OLD_DIR"
   MANIFEST="$BACKUP_DIR/manifest-$name-$TS.env"
-  (( DRY_RUN )) || { write_manifest; ln -sfn "$MANIFEST" "$BACKUP_DIR/manifest-$name-latest.env"; }
+  (( DRY_RUN )) || { write_manifest; echo "$MANIFEST" >"$BACKUP_DIR/manifest-$name-latest.txt"; }
 
   # ---- Migration de la base -------------------------------------------------
   if (( DO_DB_UPGRADE )); then
     info "Migration de la base de données (console.php updatedb)…"
     if (( DRY_RUN )); then
       echo "   [dry-run] $PHP_BIN application/commands/console.php updatedb"
-    elif ( cd "$LS_DIR" && as_web_user "$PHP_BIN" application/commands/console.php updatedb ) 2>&1 | tee -a "$LOG_FILE" \
+    elif run_in_dir_logged "$LS_DIR" as_web_user "$PHP_BIN" application/commands/console.php updatedb \
          && [[ "$(read_version_php "$LS_DIR" dbversionnumber)" == "$(db_current_version)" ]]; then
       ok "Base de données migrée (version de schéma $(db_current_version))."
     else
@@ -621,7 +654,7 @@ cmd_update() {
   echo
   if (( DRY_RUN )); then ok "Simulation terminée : $CUR_VERSION -> $installed (rien n'a été modifié)"; return 0; fi
   ok "LimeSurvey mis à jour : $CUR_VERSION -> $installed"
-  cat <<EOF
+  heredoc <<EOF
    Sauvegarde BDD     : ${DB_DUMP:-aucune}
    Archive fichiers   : ${FILES_ARCHIVE:-aucune}
    Ancienne version   : $OLD_DIR
@@ -635,25 +668,30 @@ do_rollback() {  # $1 = manifeste
   [[ -f "$m" ]] || die "Manifeste introuvable : $m"
   # shellcheck disable=SC1090
   local LS_DIR_M OLD_DIR_M DB_DUMP_M FILES_M FROM_M OWNER_M
-  LS_DIR_M="$(  source "$m"; echo "$LS_DIR")"
-  OLD_DIR_M="$( source "$m"; echo "$OLD_DIR")"
-  DB_DUMP_M="$( source "$m"; echo "$DB_DUMP")"
-  FILES_M="$(   source "$m"; echo "$FILES_ARCHIVE")"
-  FROM_M="$(    source "$m"; echo "$FROM_VERSION")"
-  OWNER_M="$(   source "$m"; echo "$OWNER")"
+  manifest_get() {  # lit une variable du manifeste sans hériter des variables globales
+    ( unset LS_DIR OLD_DIR DB_DUMP FILES_ARCHIVE FROM_VERSION TO_VERSION OWNER
+      source "$m"; eval "printf '%s' \"\${$1-}\"" )
+  }
+  LS_DIR_M="$(manifest_get LS_DIR)"
+  OLD_DIR_M="$(manifest_get OLD_DIR)"
+  DB_DUMP_M="$(manifest_get DB_DUMP)"
+  FILES_M="$(manifest_get FILES_ARCHIVE)"
+  FROM_M="$(manifest_get FROM_VERSION)"
+  OWNER_M="$(manifest_get OWNER)"
+  [[ -n "$LS_DIR_M" ]] || die "Manifeste incomplet ou corrompu : $m"
   [[ "$LS_DIR_M" == "$LS_DIR" ]] || die "Le manifeste concerne $LS_DIR_M, pas $LS_DIR."
 
   # 1) Fichiers
-  local failed; failed="$(dirname "$LS_DIR")/.$(basename "$LS_DIR").failed-$(date +%Y%m%d-%H%M%S)"
+  local failed; failed="$(dn "$LS_DIR")/.$(bn "$LS_DIR").failed-$(date +%Y%m%d-%H%M%S)"
   if [[ -d "$OLD_DIR_M" ]]; then
     info "Restauration des fichiers depuis $OLD_DIR_M…"
     swap_dirs "$LS_DIR" "$OLD_DIR_M" "$failed"
   elif [[ -f "$FILES_M" ]]; then
     info "Restauration des fichiers depuis l'archive $FILES_M…"
     run mv "$LS_DIR" "$failed"
-    run tar -xzf "$FILES_M" -C "$(dirname "$LS_DIR")"
+    run tar -xzf "$FILES_M" -C "$(dn "$LS_DIR")"
     run mkdir -p "$LS_DIR/tmp/assets" "$LS_DIR/tmp/runtime" "$LS_DIR/tmp/upload"
-    [[ $EUID -eq 0 ]] && run chown -R "$OWNER_M" "$LS_DIR/tmp"
+    if [[ $EUID -eq 0 ]] && command -v chown >/dev/null 2>&1; then run chown -R "$OWNER_M" "$LS_DIR/tmp"; fi
   else
     die "Ni l'ancien répertoire ni l'archive de fichiers ne sont disponibles."
   fi
@@ -676,10 +714,10 @@ do_rollback() {  # $1 = manifeste
 }
 
 cmd_rollback() {
-  local name; name="$(basename "$LS_DIR")"
+  local name; name="$(bn "$LS_DIR")"
   mkdir -p "$BACKUP_DIR"
   LOG_FILE="$BACKUP_DIR/rollback-$TS.log"; : >"$LOG_FILE"
-  [[ -n "$MANIFEST" ]] || MANIFEST="$(readlink -f "$BACKUP_DIR/manifest-$name-latest.env" 2>/dev/null || true)"
+  [[ -n "$MANIFEST" ]] || { [[ -f "$BACKUP_DIR/manifest-$name-latest.txt" ]] && MANIFEST="$(< "$BACKUP_DIR/manifest-$name-latest.txt")"; } || true
   [[ -n "$MANIFEST" && -f "$MANIFEST" ]] || die "Aucun manifeste trouvé dans $BACKUP_DIR (utilisez --manifest)."
   need "$PHP_BIN"
   info "Manifeste : $MANIFEST"
@@ -687,7 +725,7 @@ cmd_rollback() {
   confirm "Restaurer cette sauvegarde (fichiers ET base de données) ?" || die "Annulé."
   trap '[[ -z "$MYCNF" ]] || rm -f "$MYCNF"' EXIT
   do_rollback "$MANIFEST"
-  (( DRY_RUN )) || rm -f "$BACKUP_DIR/manifest-$name-latest.env"
+  (( DRY_RUN )) || rm -f "$BACKUP_DIR/manifest-$name-latest.txt"
   ok "Retour arrière terminé."
 }
 

@@ -106,6 +106,9 @@ $_SESSION['seen'] = time();
 if (($_GET['api'] ?? '') !== '') {
     api();
 }
+if (($_GET['download'] ?? '') !== '') {
+    download_backup((string) $_GET['download']);
+}
 render_app();
 
 // ============================================================================
@@ -1125,12 +1128,46 @@ function list_backups(): array
     return $out;
 }
 
-function delete_backup(string $name): void
+/** Chemin d'une sauvegarde, après validation stricte du nom (aucun autre fichier accessible). */
+function backup_path(string $name): string
 {
     if (!preg_match('/^db-[A-Za-z0-9._+-]+\.sql(\.INVALIDE)?$/', $name) || strpos($name, '..') !== false) {
         throw new RuntimeException('Nom de fichier invalide.');
     }
-    $f = backup_dir() . '/' . $name;
+    return backup_dir() . '/' . $name;
+}
+
+/** Envoie une sauvegarde au navigateur (session authentifiée requise, vérifiée plus haut). */
+function download_backup(string $name): void
+{
+    try {
+        $f = backup_path($name);
+        if (!is_file($f)) {
+            throw new RuntimeException('Sauvegarde introuvable.');
+        }
+    } catch (Throwable $e) {
+        http_response_code(404);
+        header('Content-Type: text/plain; charset=utf-8');
+        exit($e->getMessage());
+    }
+    session_write_close();
+    extend_time(3600);
+    while (ob_get_level()) {
+        ob_end_clean();
+    }
+    header('Content-Type: application/sql');
+    header('Content-Disposition: attachment; filename="' . $name . '"');
+    header('Content-Length: ' . filesize($f));
+    readfile($f);
+    $s = load_state();
+    slog($s, 'info', "Sauvegarde téléchargée : $name");
+    save_state($s);
+    exit;
+}
+
+function delete_backup(string $name): void
+{
+    $f = backup_path($name);
     if (!is_file($f)) {
         throw new RuntimeException("Sauvegarde introuvable : $name");
     }
@@ -1396,7 +1433,7 @@ form .btn{margin-top:16px;width:100%;justify-content:center}
 .inline{display:inline-flex;align-items:center;gap:6px}.inline select{width:auto;padding:6px 8px}
 #backups li{align-items:center}#backups label{display:flex;gap:10px;align-items:center;margin:0;font-weight:400;flex:1;min-width:0}
 #backups .name{word-break:break-all}.tag{font-size:12px;padding:1px 8px;border-radius:99px;background:var(--code);color:var(--muted);white-space:nowrap}
-.tag.err{background:var(--err-bg);color:var(--err)}.tag.keep{background:var(--ok-bg);color:var(--ok)}
+.tag.err{background:var(--err-bg);color:var(--err)}.btn.small{padding:4px 10px;font-size:13px;margin-left:8px}.tag.keep{background:var(--ok-bg);color:var(--ok)}
 CSS;
 }
 
@@ -1542,6 +1579,12 @@ function renderBackups(list) {
     cb.value = b.name; cb.disabled = b.protected; cb.onchange = updateBkButtons;
     li.querySelector('.name').textContent = b.name;
     li.querySelector('span.muted').textContent = b.date + ' · ' + b.size;
+    if (!b.invalid) {
+      const a = document.createElement('a');
+      a.className = 'btn small'; a.textContent = 'Télécharger';
+      a.href = '?download=' + encodeURIComponent(b.name); a.setAttribute('download', b.name);
+      li.appendChild(a);
+    }
     if (b.protected) li.querySelector('label').insertAdjacentHTML('beforeend', '<span class="tag keep" title="Nécessaire pour revenir à la version précédente">retour arrière</span>');
     if (b.invalid) li.querySelector('label').insertAdjacentHTML('beforeend', '<span class="tag err">invalide</span>');
     ul.appendChild(li);

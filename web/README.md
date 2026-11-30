@@ -16,7 +16,7 @@ Elle propose aussi :
 - un **retour arrière** (fichiers et base) ;
 - une **sauvegarde seule de la base** ;
 - la **suppression des anciennes versions** de LimeSurvey ;
-- la **gestion des sauvegardes** : liste avec date et taille, suppression d'une sélection, ou conservation des N plus récentes seulement. La sauvegarde nécessaire au retour arrière de la dernière mise à jour est verrouillée.
+- la **gestion des sauvegardes** : liste avec date et taille, **téléchargement** (fichier `.sql`, réimportable avec phpMyAdmin), suppression d'une sélection, ou conservation des N plus récentes seulement. La sauvegarde nécessaire au retour arrière de la dernière mise à jour est verrouillée.
 
 Le travail est découpé en étapes de quelques secondes, que la page enchaîne automatiquement : cela fonctionne même avec une limite d'exécution PHP très basse. Si vous fermez l'onglet pendant une opération, elle reprend quand vous rouvrez la page.
 

@@ -463,6 +463,14 @@ build_staging() {  # copie la nouvelle version + éléments conservés -> $STAGI
   for e in "$LS_DIR"/* "$LS_DIR"/.[!.]* "$LS_DIR"/..?*; do
     [[ -e "$e" || -L "$e" ]] || continue
     name="$(bn "$e")"
+    # Fichiers de développement de LimeSurvey exclus des archives officielles
+    # (export-ignore dans son .gitattributes) : inutiles en production.
+    case "$name" in
+      tests|gulpfile.js|composer.json|composer.lock|package.json|yarn.lock|manifest.yml|\
+      phpci.yml|phpcs.ruleset.xml|phpunit.xml|psalm*.xml|CONTRIBUTING.md|\
+      .bowerrc|.editorconfig|.eslint*|.flowconfig|.gitattributes|.github|.gitignore|.jshintrc)
+        _log "Ignoré (fichier de développement LimeSurvey) : $name"; continue ;;
+    esac
     if [[ ! -e "$NEW_ROOT/$name" && ! -L "$NEW_ROOT/$name" ]]; then
       run cp -a "$e" "$STAGING/$name"
       ok "Conservé (hors LimeSurvey) : $name"

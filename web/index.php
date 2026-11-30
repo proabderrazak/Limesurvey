@@ -1101,6 +1101,57 @@ function public_state(array $s): array
 }
 
 // ============================================================================
+//  Sauvegardes
+// ============================================================================
+/** Sauvegarde nécessaire au retour arrière (à ne pas supprimer). */
+function protected_backup(): string
+{
+    $s = load_state();
+    return !empty($s['last_update']['db_file']) ? basename((string) $s['last_update']['db_file']) : '';
+}
+
+function list_backups(): array
+{
+    $dir = backup_dir();
+    $out = [];
+    foreach (scandir($dir) ?: [] as $e) {
+        if (preg_match('/^db-.+\.sql(\.INVALIDE)?$/', $e) && is_file("$dir/$e")) {
+            $out[] = ['name' => $e, 'size' => human_size((float) filesize("$dir/$e")), 'mtime' => filemtime("$dir/$e"),
+                'date' => date('d/m/Y H:i', (int) filemtime("$dir/$e")), 'invalid' => substr($e, -9) === '.INVALIDE',
+                'protected' => $e === protected_backup()];
+        }
+    }
+    usort($out, fn($a, $b) => $b['mtime'] <=> $a['mtime']);   // plus récentes d'abord
+    return $out;
+}
+
+function delete_backup(string $name): void
+{
+    if (!preg_match('/^db-[A-Za-z0-9._+-]+\.sql(\.INVALIDE)?$/', $name) || strpos($name, '..') !== false) {
+        throw new RuntimeException('Nom de fichier invalide.');
+    }
+    $f = backup_dir() . '/' . $name;
+    if (!is_file($f)) {
+        throw new RuntimeException("Sauvegarde introuvable : $name");
+    }
+    if ($name === protected_backup()) {
+        throw new RuntimeException('Cette sauvegarde sert au retour arrière de la dernière mise à jour : '
+            . 'supprimez d\'abord les anciennes versions si vous n\'en avez plus besoin.');
+    }
+    if (!@unlink($f)) {
+        throw new RuntimeException("Suppression impossible : $name");
+    }
+}
+
+function assert_idle(): void
+{
+    $st = load_state()['status'] ?? 'idle';
+    if ($st === 'running' || $st === 'manual') {
+        throw new RuntimeException('Une opération est en cours : réessayez quand elle sera terminée.');
+    }
+}
+
+// ============================================================================
 //  Vérifications préalables
 // ============================================================================
 function preflight(): array
@@ -1182,7 +1233,34 @@ function api(): void
                 } catch (Throwable $e) {
                     $p['checks'][] = ['level' => 'err', 'label' => 'Versions disponibles', 'detail' => $e->getMessage()];
                 }
-                $out = ['preflight' => $p, 'versions' => $versions, 'state' => public_state(load_state())];
+                $out = ['preflight' => $p, 'versions' => $versions, 'state' => public_state(load_state()),
+                    'backups' => list_backups()];
+                break;
+            case 'delete_backups':   // suppression d'une sélection
+                assert_idle();
+                $names = array_filter(explode("\n", (string) ($_POST['names'] ?? '')));
+                foreach ($names as $n) {
+                    delete_backup($n);
+                }
+                $s = load_state();
+                slog($s, 'ok', count($names) . ' sauvegarde(s) supprimée(s).');
+                save_state($s);
+                $out = ['backups' => list_backups(), 'deleted' => count($names)];
+                break;
+            case 'prune_backups':    // ne garder que les N plus récentes
+                assert_idle();
+                $keep = max(1, (int) ($_POST['keep'] ?? 3));
+                $n = 0;
+                foreach (array_slice(list_backups(), $keep) as $b) {
+                    if (!$b['protected']) {
+                        delete_backup($b['name']);
+                        $n++;
+                    }
+                }
+                $s = load_state();
+                slog($s, 'ok', "$n ancienne(s) sauvegarde(s) supprimée(s), $keep conservée(s).");
+                save_state($s);
+                $out = ['backups' => list_backups(), 'deleted' => $n];
                 break;
             case 'start':
                 $s = load_state();
@@ -1315,6 +1393,10 @@ form .btn{margin-top:16px;width:100%;justify-content:center}
 .log{background:var(--code);border-radius:8px;padding:12px;font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;max-height:340px;overflow:auto;white-space:pre-wrap;word-break:break-word}
 .log .ok{color:var(--ok)}.log .warn{color:var(--warn)}.log .err{color:var(--err)}code{background:var(--code);padding:1px 5px;border-radius:4px}
 .hidden{display:none!important}
+.inline{display:inline-flex;align-items:center;gap:6px}.inline select{width:auto;padding:6px 8px}
+#backups li{align-items:center}#backups label{display:flex;gap:10px;align-items:center;margin:0;font-weight:400;flex:1;min-width:0}
+#backups .name{word-break:break-all}.tag{font-size:12px;padding:1px 8px;border-radius:99px;background:var(--code);color:var(--muted);white-space:nowrap}
+.tag.err{background:var(--err-bg);color:var(--err)}.tag.keep{background:var(--ok-bg);color:var(--ok)}
 CSS;
 }
 
@@ -1369,6 +1451,16 @@ function render_app(): void
     <button class="btn hidden" id="btn-reset">Abandonner</button>
     <button class="btn danger hidden" id="btn-rollback">Revenir à la version précédente</button>
     <button class="btn hidden" id="btn-cleanup">Supprimer les anciennes versions</button>
+  </div>
+</section>
+<section class="card">
+  <h2>Sauvegardes de la base</h2>
+  <p class="muted" id="bk-summary"></p>
+  <ul class="checks" id="backups"></ul>
+  <div class="actions">
+    <button class="btn danger" id="btn-bk-delete" disabled>Supprimer la sélection</button>
+    <span class="inline">Garder les <select id="bk-keep"><option>1</option><option>2</option><option selected>3</option><option>5</option><option>10</option></select> plus récentes</span>
+    <button class="btn" id="btn-bk-prune">Supprimer les plus anciennes</button>
   </div>
 </section>
 <section class="card">
@@ -1435,6 +1527,34 @@ function renderOverview(o) {
   if (!newer.length) { const opt = document.createElement('option'); opt.textContent = 'Déjà à jour'; opt.value = ''; sel.appendChild(opt); }
   $('btn-update').disabled = !newer.length || busy;
   renderState(o.state);
+  renderBackups(o.backups);
+}
+
+function renderBackups(list) {
+  const ul = $('backups'); ul.innerHTML = '';
+  $('bk-summary').textContent = list.length
+    ? list.length + ' sauvegarde(s), de la plus récente à la plus ancienne.'
+    : 'Aucune sauvegarde pour le moment.';
+  for (const b of list) {
+    const li = document.createElement('li');
+    li.innerHTML = '<label><input type="checkbox"><span class="name"></span></label><span class="muted"></span>';
+    const cb = li.querySelector('input');
+    cb.value = b.name; cb.disabled = b.protected; cb.onchange = updateBkButtons;
+    li.querySelector('.name').textContent = b.name;
+    li.querySelector('span.muted').textContent = b.date + ' · ' + b.size;
+    if (b.protected) li.querySelector('label').insertAdjacentHTML('beforeend', '<span class="tag keep" title="Nécessaire pour revenir à la version précédente">retour arrière</span>');
+    if (b.invalid) li.querySelector('label').insertAdjacentHTML('beforeend', '<span class="tag err">invalide</span>');
+    ul.appendChild(li);
+  }
+  $('btn-bk-prune').disabled = list.length <= 1;
+  updateBkButtons();
+}
+
+const checkedBackups = () => [...document.querySelectorAll('#backups input:checked')].map(c => c.value);
+function updateBkButtons() {
+  const n = checkedBackups().length;
+  $('btn-bk-delete').disabled = !n;
+  $('btn-bk-delete').textContent = n ? 'Supprimer la sélection (' + n + ')' : 'Supprimer la sélection';
 }
 
 const base = v => v.split('+')[0];
@@ -1509,6 +1629,18 @@ $('btn-rollback').onclick = () => {
 $('btn-cleanup').onclick = () => { if (confirm('Supprimer définitivement les anciennes versions ?\n\nLe retour arrière ne sera plus possible.')) loop(api('start', {job: 'cleanup'})); };
 $('btn-verify').onclick = () => loop(api('verify'));
 $('btn-retry').onclick = () => loop(api('retry').catch(() => api('step')));
+$('btn-bk-delete').onclick = async () => {
+  const names = checkedBackups();
+  if (!names.length || !confirm('Supprimer définitivement ' + names.length + ' sauvegarde(s) ?')) return;
+  try { const r = await api('delete_backups', {names: names.join('\n')}); renderBackups(r.backups); showError(''); }
+  catch (e) { showError(e.message); }
+};
+$('btn-bk-prune').onclick = async () => {
+  const keep = $('bk-keep').value;
+  if (!confirm('Supprimer toutes les sauvegardes sauf les ' + keep + ' plus récentes ?\n\nLa sauvegarde utilisée pour le retour arrière est toujours conservée.')) return;
+  try { const r = await api('prune_backups', {keep}); renderBackups(r.backups); showError(''); }
+  catch (e) { showError(e.message); }
+};
 $('btn-reset').onclick = async () => { try { renderState((await api('reset')).state); } catch (e) { showError(e.message); } refresh(); };
 
 (async () => {

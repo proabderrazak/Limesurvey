@@ -150,6 +150,10 @@ to_array() { local -n _arr="$1"; local IFS=$'\n'; set -f; _arr=( $2 ); set +f; }
 bn() { local p="${1%/}"; echo "${p##*/}"; }
 dn() { local p="${1%/}"; if [[ "$p" == */* ]]; then p="${p%/*}"; echo "${p:-/}"; else echo .; fi; }
 first_line() { local l=""; IFS= read -r l || true; echo "$l"; }
+human_size() {  # taille réelle du fichier (du donne l'espace disque, parfois trompeur)
+  "$PHP_BIN" -r '$s = filesize($argv[1]); $u = ["o","Ko","Mo","Go","To"]; $i = 0;
+    while ($s >= 1024 && $i < 4) { $s /= 1024; $i++; } printf($i ? "%.1f %s" : "%d %s", $s, $u[$i]);' "$1"
+}
 same_content() { [[ -f "$1" && -f "$2" && "$(< "$1")" == "$(< "$2")" ]]; }
 hex_decode() { local h="$1" out="" c i; for (( i=0; i<${#h}; i+=2 )); do printf -v c "\\x${h:i:2}"; out+="$c"; done; printf '%s' "$out"; }
 file_owner() {  # user:group du fichier
@@ -329,7 +333,7 @@ db_backup() {  # $1 = fichier de destination
     mv -f "$dest" "$dest.INVALIDE"
     die "Sauvegarde INVALIDE : $n table(s) dans le dump (attendu : ${expected:-≥1}). Rien n'a été modifié. Fichier : $dest.INVALIDE"
   fi
-  ok "Base sauvegardée : $dest ($(du -h "$dest" | cut -f1), $n tables)"
+  ok "Base sauvegardée : $dest ($(human_size "$dest"), $n tables)"
 }
 
 db_restore() {  # $1 = fichier dump
@@ -560,7 +564,7 @@ clear_cache() {
 preflight() {
   # Toutes les commandes externes utilisées, vérifiées AVANT toute modification
   local c
-  for c in "$PHP_BIN" tar gzip gunzip find cp mv rm mkdir chmod date sort sed grep tail cut du; do need "$c"; done
+  for c in "$PHP_BIN" tar gzip gunzip find cp mv rm mkdir chmod date sort sed grep tail; do need "$c"; done
   if [[ -z "$SOURCE" || "$SOURCE" =~ ^https?:// ]]; then need curl; fi
   if [[ -z "$SOURCE" ]]; then need git; fi
   if [[ "$SOURCE" == *.zip ]]; then need unzip; fi
@@ -672,7 +676,7 @@ cmd_update() {
     FILES_ARCHIVE="$BACKUP_DIR/files-$name-$CUR_VERSION-$TS.tar.gz"
     info "Archivage des fichiers -> $FILES_ARCHIVE…"
     run tar -czf "$FILES_ARCHIVE" -C "$parent" --exclude="$name/tmp/*" "$name"
-    (( DRY_RUN )) || ok "Fichiers archivés ($(du -h "$FILES_ARCHIVE" | cut -f1))"
+    (( DRY_RUN )) || ok "Fichiers archivés ($(human_size "$FILES_ARCHIVE"))"
   fi
 
   # ---- Nouvelle arborescence -------------------------------------------------
